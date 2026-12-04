@@ -150,6 +150,7 @@ func (d *Daemon) Run(parent context.Context) error {
 	go d.clipboardWriteLoop()
 	go d.connectLoop()
 	<-d.ctx.Done()
+	slog.Info("daemon stopping", "device", d.cfg.Name, "id", short(d.id.ID))
 	d.close()
 	return nil
 }
@@ -193,14 +194,15 @@ func (d *Daemon) acceptLoop() {
 		select {
 		case d.handshakes <- struct{}{}:
 			go func() {
-				d.handleTLS(c.(*tls.Conn), false, func() { <-d.handshakes })
+				_ = d.handleTLS(c.(*tls.Conn), false, func() { <-d.handshakes })
 			}()
 		default:
+			slog.Warn("rejected inbound connection: max concurrent handshakes reached", "address", c.RemoteAddr().String())
 			_ = c.Close()
 		}
 	}
 }
-func (d *Daemon) handleTLS(c *tls.Conn, outbound bool, handshakeDone func()) {
+func (d *Daemon) handleTLS(c *tls.Conn, outbound bool, handshakeDone func()) error {
 	defer func() {
 		if handshakeDone != nil {
 			handshakeDone()
@@ -208,12 +210,16 @@ func (d *Daemon) handleTLS(c *tls.Conn, outbound bool, handshakeDone func()) {
 	}()
 	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		c.Close()
-		return
+		return err
 	}
 	if err := c.HandshakeContext(d.ctx); err != nil {
-		slog.Debug("TLS handshake rejected", "error", safeError(err))
+		if outbound {
+			slog.Debug("outbound TLS handshake failed", "address", c.RemoteAddr().String(), "error", safeError(err))
+		} else {
+			slog.Debug("TLS handshake rejected", "address", c.RemoteAddr().String(), "error", safeError(err))
+		}
 		c.Close()
-		return
+		return err
 	}
 	if handshakeDone != nil {
 		handshakeDone()
@@ -223,10 +229,14 @@ func (d *Daemon) handleTLS(c *tls.Conn, outbound bool, handshakeDone func()) {
 	switch c.ConnectionState().NegotiatedProtocol {
 	case transport.ALPNPair:
 		d.handleIncomingPair(c)
+		return nil
 	case transport.ALPNSync:
-		d.handleSync(c, outbound)
+		return d.handleSync(c, outbound)
 	default:
+		err := fmt.Errorf("unsupported negotiated protocol %q", c.ConnectionState().NegotiatedProtocol)
+		slog.Warn("closing connection with unsupported protocol", "direction", directionLabel(outbound), "address", c.RemoteAddr().String(), "protocol", c.ConnectionState().NegotiatedProtocol)
 		c.Close()
+		return err
 	}
 }
 
@@ -355,10 +365,26 @@ func (d *Daemon) pair(ctx context.Context, query string) (pairing.Peer, error) {
 	return peer, nil
 }
 
+type dialState struct {
+	backoff   *transport.Backoff
+	lastError string
+	failures  int
+}
+
+const minHealthySession = 5 * time.Second
+
 func (d *Daemon) connectLoop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	backoffs := map[string]*transport.Backoff{}
+	states := map[string]*dialState{}
+	getState := func(id string) *dialState {
+		st := states[id]
+		if st == nil {
+			st = &dialState{backoff: &transport.Backoff{}}
+			states[id] = st
+		}
+		return st
+	}
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -371,59 +397,123 @@ func (d *Daemon) connectLoop() {
 				if !ok || tp.State != pairing.Trusted || d.id.ID >= dp.ID || d.connected(dp.ID) || !d.beginConnect(dp.ID) {
 					continue
 				}
-				endpoint, err := dp.Endpoint()
-				if err != nil {
+				endpoints := appendUniqueEndpoints(dp.Endpoints(), d.lastKnownEndpoint(dp.ID))
+				if len(endpoints) == 0 {
 					d.endConnect(dp.ID)
 					continue
 				}
-				b := backoffs[dp.ID]
-				if b == nil {
-					b = &transport.Backoff{}
-					backoffs[dp.ID] = b
-				}
-				go func(dp discovery.Peer, tp pairing.Peer, endpoint string, b *transport.Backoff) {
-					defer d.endConnect(dp.ID)
-					if err := d.dialSync(dp, tp, endpoint); err != nil {
-						d.recordError(dp.ID, err)
-						_ = transport.Sleep(d.ctx, b.Next())
-					} else {
-						b.Reset()
-					}
-				}(dp, tp, endpoint, b)
+				st := getState(dp.ID)
+				go d.attemptConnect(dp, tp, endpoints, "mdns", st)
 			}
-			// A manual hostname is only a location hint. The normal pinned
-			// certificate and hello identity checks still determine which trusted
-			// peer, if any, is allowed to connect there.
+			// Fall back to last-known LAN address and manual hostname hints when
+			// mDNS discovery is temporarily stale or unavailable. Pinned
+			// certificate and hello identity checks still enforce peer trust.
 			for _, tp := range d.store.List() {
 				if tp.State != pairing.Trusted || d.id.ID >= tp.ID || seen[tp.ID] || d.connected(tp.ID) || !d.beginConnect(tp.ID) {
 					continue
 				}
-				endpoints := d.manualEndpoints()
+				source := "last_known"
+				lastEP := d.lastKnownEndpoint(tp.ID)
+				manualEPs := d.manualEndpoints()
+				if lastEP == "" && len(manualEPs) > 0 {
+					source = "manual"
+				}
+				endpoints := appendUniqueEndpoints(nil, lastEP)
+				endpoints = appendUniqueEndpoints(endpoints, manualEPs...)
 				if len(endpoints) == 0 {
 					d.endConnect(tp.ID)
 					continue
 				}
-				b := backoffs[tp.ID]
-				if b == nil {
-					b = &transport.Backoff{}
-					backoffs[tp.ID] = b
-				}
+				st := getState(tp.ID)
 				dp := discovery.Peer{ID: tp.ID, Name: tp.Name, Fingerprint: tp.Fingerprint}
-				go func() {
-					defer d.endConnect(tp.ID)
-					var lastErr error
-					for _, endpoint := range endpoints {
-						if lastErr = d.dialSync(dp, tp, endpoint); lastErr == nil {
-							b.Reset()
-							return
-						}
-					}
-					d.recordError(tp.ID, lastErr)
-					_ = transport.Sleep(d.ctx, b.Next())
-				}()
+				go d.attemptConnect(dp, tp, endpoints, source, st)
 			}
 		}
 	}
+}
+
+func (d *Daemon) attemptConnect(dp discovery.Peer, tp pairing.Peer, endpoints []string, source string, st *dialState) {
+	defer d.endConnect(tp.ID)
+	var lastErr error
+	for _, endpoint := range endpoints {
+		started := time.Now()
+		err := d.dialSync(dp, tp, endpoint)
+		if err == nil {
+			// Connection was established and later ended cleanly.
+			if time.Since(started) >= minHealthySession {
+				st.backoff.Reset()
+				st.failures = 0
+				st.lastError = ""
+				return
+			}
+			lastErr = errors.New("connection closed immediately")
+			continue
+		}
+		lastErr = err
+		if d.ctx.Err() != nil {
+			return
+		}
+		// If the session stayed up long enough to be considered healthy before
+		// disconnecting with an error, reset backoff so reconnect is immediate.
+		if time.Since(started) >= minHealthySession {
+			st.backoff.Reset()
+			st.failures = 0
+			st.lastError = ""
+			return
+		}
+	}
+	if d.ctx.Err() != nil {
+		return
+	}
+	d.recordError(tp.ID, lastErr)
+	wait := st.backoff.Next()
+	errText := safeError(lastErr)
+	st.failures++
+	if st.failures == 1 || errText != st.lastError || st.failures%30 == 0 {
+		slog.Warn("peer reconnect failed", "peer", tp.Name, "id", short(tp.ID), "source", source, "endpoints", endpoints, "attempt", st.failures, "retry_in", wait.Round(time.Millisecond).String(), "error", errText)
+	} else {
+		slog.Debug("peer reconnect failed", "peer", tp.Name, "id", short(tp.ID), "source", source, "endpoints", endpoints, "attempt", st.failures, "retry_in", wait.Round(time.Millisecond).String(), "error", errText)
+	}
+	st.lastError = errText
+	_ = transport.Sleep(d.ctx, wait)
+}
+
+func (d *Daemon) lastKnownEndpoint(id string) string {
+	d.mu.RLock()
+	addr := d.stats[id].Address
+	d.mu.RUnlock()
+	if addr == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !discovery.IsDirectLANIP(ip) {
+		return ""
+	}
+	return addr
+}
+
+func appendUniqueEndpoints(base []string, extra ...string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, ep := range base {
+		if ep == "" || seen[ep] {
+			continue
+		}
+		seen[ep] = true
+		out = append(out, ep)
+	}
+	for _, ep := range extra {
+		if ep == "" || seen[ep] {
+			continue
+		}
+		seen[ep] = true
+		out = append(out, ep)
+	}
+	return out
 }
 func (d *Daemon) beginConnect(id string) bool {
 	d.mu.Lock()
@@ -461,29 +551,37 @@ func (d *Daemon) dialSync(dp discovery.Peer, tp pairing.Peer, endpoint string) e
 	if err != nil {
 		return err
 	}
-	d.handleTLS(raw.(*tls.Conn), true, nil)
-	return nil
+	return d.handleTLS(raw.(*tls.Conn), true, nil)
 }
 
-func (d *Daemon) handleSync(c *tls.Conn, outbound bool) {
+func (d *Daemon) handleSync(c *tls.Conn, outbound bool) error {
 	defer c.Close()
+	dir := directionLabel(outbound)
+	remoteAddr := c.RemoteAddr().String()
 	fp := identity.Fingerprint(c.ConnectionState().PeerCertificates[0].Raw)
 	trusted, ok := d.store.TrustedFingerprint(fp)
 	if !ok {
-		return
+		err := errors.New("untrusted peer fingerprint")
+		slog.Warn("sync handshake rejected", "direction", dir, "address", remoteAddr, "stage", "trust", "error", err)
+		return err
 	}
 	if outbound {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := protocol.Write(c, protocol.Message{Type: "hello", DeviceID: d.id.ID, Name: d.cfg.Name}, 16<<10); err != nil {
-			return
+			slog.Warn("sync handshake failed", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr, "stage", "hello_write", "error", safeError(err))
+			return err
 		}
 	}
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	m, err := protocol.Read(c, 16<<10)
 	if err != nil {
-		return
+		slog.Warn("sync handshake failed", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr, "stage", "hello_read", "error", safeError(err))
+		return err
 	}
 	if m.Type != "hello" || m.DeviceID != trusted.ID {
-		return
+		err := fmt.Errorf("unexpected hello message (type=%q)", m.Type)
+		slog.Warn("sync handshake rejected", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr, "stage", "hello_verify", "error", err)
+		return err
 	}
 	peerName := pairing.NormalizeDeviceName(m.Name)
 	if peerName != "" && peerName != trusted.Name {
@@ -492,22 +590,33 @@ func (d *Daemon) handleSync(c *tls.Conn, outbound bool) {
 		}
 	}
 	if !outbound {
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err = protocol.Write(c, protocol.Message{Type: "hello", DeviceID: d.id.ID, Name: d.cfg.Name}, 16<<10); err != nil {
-			return
+			slog.Warn("sync handshake failed", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr, "stage", "hello_write", "error", safeError(err))
+			return err
 		}
 	}
 	// Stable UUID connection ownership: smaller ID must be the dialer.
 	if outbound != (d.id.ID < trusted.ID) {
-		return
+		err := errors.New("connection ownership mismatch")
+		slog.Debug("sync connection closed due to ownership tie-breaker", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr)
+		return err
 	}
 	pc := &peerConn{id: trusted.ID, conn: c, outbound: outbound, out: make(chan protocol.Message, 1), done: make(chan struct{})}
 	if !d.register(pc) {
-		return
+		return errors.New("failed to register peer connection")
 	}
 	defer d.unregister(pc)
-	slog.Info("peer connected", "peer", trusted.Name, "id", short(trusted.ID), "address", c.RemoteAddr().String())
+	connectedAt := time.Now()
+	slog.Info("peer connected", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr)
 	go d.writeLoop(pc)
-	d.readLoop(pc)
+	err = d.readLoop(pc)
+	reason := "eof"
+	if err != nil && !errors.Is(err, io.EOF) {
+		reason = safeError(err)
+	}
+	slog.Info("peer disconnected", "direction", dir, "peer", trusted.Name, "id", short(trusted.ID), "address", remoteAddr, "duration", time.Since(connectedAt).Round(time.Millisecond).String(), "reason", reason)
+	return err
 }
 func (d *Daemon) register(pc *peerConn) bool {
 	if pc.out == nil {
@@ -535,6 +644,7 @@ func (d *Daemon) register(pc *peerConn) bool {
 	d.stats[pc.id] = s
 	d.mu.Unlock()
 	if old != nil && old.conn != nil {
+		slog.Info("peer connection replaced", "id", short(pc.id), "old_address", old.conn.RemoteAddr().String(), "new_address", pc.conn.RemoteAddr().String())
 		_ = old.conn.Close()
 	}
 	return true
@@ -555,7 +665,7 @@ func (d *Daemon) connected(id string) bool {
 	defer d.mu.RUnlock()
 	return d.conns[id] != nil
 }
-func (d *Daemon) readLoop(pc *peerConn) {
+func (d *Daemon) readLoop(pc *peerConn) error {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	errs := make(chan error, 1)
@@ -585,7 +695,10 @@ func (d *Daemon) readLoop(pc *peerConn) {
 				}
 				d.enqueueClipboard(inboundClipboard{peerID: pc.id, eventID: m.EventID, text: m.Text})
 			case "ping":
-				_ = d.send(pc, protocol.Message{Type: "pong", Nonce: m.Nonce})
+				if err := d.send(pc, protocol.Message{Type: "pong", Nonce: m.Nonce}); err != nil {
+					errs <- fmt.Errorf("pong write: %w", err)
+					return
+				}
 			case "pong":
 			default:
 			}
@@ -594,17 +707,19 @@ func (d *Daemon) readLoop(pc *peerConn) {
 	for {
 		select {
 		case <-d.ctx.Done():
-			return
+			return d.ctx.Err()
 		case <-tick.C:
 			nonce, _ := pairing.RandomNonce()
 			if err := d.send(pc, protocol.Message{Type: "ping", Nonce: nonce}); err != nil {
-				return
+				err = fmt.Errorf("ping write: %w", err)
+				d.recordError(pc.id, err)
+				return err
 			}
 		case err := <-errs:
 			if !errors.Is(err, io.EOF) {
 				d.recordError(pc.id, err)
 			}
-			return
+			return err
 		}
 	}
 }
@@ -675,6 +790,7 @@ func (d *Daemon) writeLoop(pc *peerConn) {
 		case m := <-pc.out:
 			if err := d.send(pc, m); err != nil {
 				d.recordError(pc.id, err)
+				slog.Warn("peer write failed", "id", short(pc.id), "type", m.Type, "error", safeError(err))
 				_ = pc.conn.Close()
 				return
 			}
@@ -882,6 +998,12 @@ func short(s string) string {
 		return s[:8]
 	}
 	return s
+}
+func directionLabel(outbound bool) string {
+	if outbound {
+		return "outbound"
+	}
+	return "inbound"
 }
 func ternary(ok bool, a, b string) string {
 	if ok {

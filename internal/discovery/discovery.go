@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -127,11 +129,20 @@ func (s *Service) refreshRegistration() {
 }
 func (s *Service) setError(err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err == nil {
-		s.lastError = ""
-	} else {
-		s.lastError = err.Error()
+	prev := s.lastError
+	next := ""
+	if err != nil {
+		next = err.Error()
+	}
+	s.lastError = next
+	s.mu.Unlock()
+
+	if next != prev {
+		if next != "" {
+			slog.Warn("discovery error", "error", next)
+		} else {
+			slog.Info("discovery recovered")
+		}
 	}
 }
 func wait(ctx context.Context, d time.Duration) bool {
@@ -248,7 +259,8 @@ func (s *Service) observe(e *zeroconf.ServiceEntry) {
 
 func (s *Service) putPeerLocked(peer Peer) {
 	s.pruneLocked(peer.LastSeen)
-	if _, exists := s.peers[peer.ID]; !exists && len(s.peers) >= maxPeers {
+	prev, exists := s.peers[peer.ID]
+	if !exists && len(s.peers) >= maxPeers {
 		var oldestID string
 		var oldest time.Time
 		for peerID, existing := range s.peers {
@@ -259,6 +271,15 @@ func (s *Service) putPeerLocked(peer Peer) {
 		delete(s.peers, oldestID)
 	}
 	s.peers[peer.ID] = peer
+	shortID := peer.ID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	if !exists {
+		slog.Info("peer discovered", "peer", peer.Name, "id", shortID, "addresses", peer.Addresses)
+	} else if !slices.Equal(prev.Addresses, peer.Addresses) {
+		slog.Info("peer addresses updated", "peer", peer.Name, "id", shortID, "addresses", peer.Addresses)
+	}
 }
 func (s *Service) Peers() []Peer {
 	s.mu.Lock()
@@ -289,6 +310,11 @@ func (s *Service) pruneLocked(now time.Time) {
 	for id, p := range s.peers {
 		if !p.LastSeen.After(cutoff) {
 			delete(s.peers, id)
+			shortID := id
+			if len(shortID) > 8 {
+				shortID = shortID[:8]
+			}
+			slog.Info("peer discovery expired", "peer", p.Name, "id", shortID)
 		}
 	}
 }
@@ -301,13 +327,27 @@ func (p Peer) Endpoint() (string, error) {
 	if len(p.Addresses) == 0 {
 		return "", fmt.Errorf("peer %s has no resolved address", p.Name)
 	}
-	if endpoint, ok := directEndpoint(p.Addresses, activeLANNetworks()); ok {
-		return endpoint, nil
+	if endpoints := directEndpoints(p.Addresses, activeLANNetworks()); len(endpoints) > 0 {
+		return endpoints[0], nil
 	}
 	return "", fmt.Errorf("peer %s has no address on a directly connected LAN", p.Name)
 }
 
+// Endpoints returns all resolved addresses on a directly connected LAN.
+func (p Peer) Endpoints() []string {
+	return directEndpoints(p.Addresses, activeLANNetworks())
+}
+
 func directEndpoint(addresses []string, networks []*net.IPNet) (string, bool) {
+	endpoints := directEndpoints(addresses, networks)
+	if len(endpoints) == 0 {
+		return "", false
+	}
+	return endpoints[0], true
+}
+
+func directEndpoints(addresses []string, networks []*net.IPNet) []string {
+	var out []string
 	for _, endpoint := range addresses {
 		host, _, err := net.SplitHostPort(endpoint)
 		if err != nil {
@@ -318,10 +358,10 @@ func directEndpoint(addresses []string, networks []*net.IPNet) (string, bool) {
 			continue
 		}
 		if isDirectIP(ip, networks) {
-			return endpoint, true
+			out = append(out, endpoint)
 		}
 	}
-	return "", false
+	return out
 }
 func (s *Service) ObserveForTest(p Peer) {
 	if p.ID == s.selfID {

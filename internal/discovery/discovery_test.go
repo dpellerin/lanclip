@@ -87,3 +87,15 @@ func TestDirectEndpointRejectsRoutedAndLoopbackAddresses(t *testing.T) {
 		t.Fatal("accepted an address outside the direct LAN")
 	}
 }
+
+func TestDirectEndpointsReturnsAllDirectLANAddresses(t *testing.T) {
+	_, network, err := net.ParseCIDR("192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addresses := []string{"127.0.0.1:24872", "192.0.2.10:24872", "198.51.100.20:24872", "192.0.2.20:24872"}
+	got := directEndpoints(addresses, []*net.IPNet{network})
+	if len(got) != 2 || got[0] != "192.0.2.10:24872" || got[1] != "192.0.2.20:24872" {
+		t.Fatalf("endpoints=%v", got)
+	}
+}
