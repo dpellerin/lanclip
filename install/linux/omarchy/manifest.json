@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "id": "com.dpellerin.lanclip",
   "name": "Lanclip",
+  "version": "1.0.0",
   "description": "Indicates when the current clipboard value arrived from another device.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Widget.qml" },
