@@ -63,9 +63,11 @@ race suite remains clipboard-safe; native clipboard tests remain opt-in.
 ## Security baseline
 
 The existing source/binary `govulncheck` gates also detected new standard-library
-advisories on Go 1.26.8 and module advisories on `x/net` v0.58.0. Go 1.26.10 and
-`x/net` v0.62.0 (with its required `x/sys` v0.49.0) pass both unchanged scan gates.
-CI, mise, toolchain selection, and development documentation use that Go patch.
+advisories on Go 1.26.8 and module advisories on `x/net` v0.58.0. Go 1.26.11 and
+`x/net` v0.62.0 still reported GO-2026-7037, GO-2026-7039, GO-2026-7049,
+GO-2026-7051, and GO-2026-7052. Go 1.26.12 and `x/net` v0.65.0 (with its required
+`x/sys` v0.51.0) pass both unchanged scan gates. CI, mise, the `go` version in
+`go.mod`, and development documentation use that Go patch.
 
 These are native locally installed binaries, not an auto-deployed web service.
 A merge does not update an already installed executable. Build on each target
